@@ -5,7 +5,7 @@ Lightweight Cloudflare Turnstile protection for the WordPress login, lost passwo
 > **Built with AI assistance** for YXETech's own WordPress sites and shared freely **as-is** under GPLv2+. No formal support or warranty is provided, though issues and pull requests are welcome.
 
 - **Repository:** https://github.com/YXETECH/wp-turnstile
-- **Version:** 1.2.2
+- **Version:** 1.3.0
 
 ## Features
 
@@ -15,6 +15,7 @@ Lightweight Cloudflare Turnstile protection for the WordPress login, lost passwo
   - WordPress Registration
   - WordPress Comments (logged-out visitors only)
   - Oxygen 6 / Breakdance Forms (for example a Contact Us form)
+  - The Oxygen 6 / Breakdance Login Form (covered by the WordPress Login setting)
 - Checks every submission on the server with Cloudflare's `siteverify` service. If Cloudflare does not confirm success, the submission is rejected ("fail closed").
 - Widget theme: Auto, Light or Dark.
 - The Secret Key is stored but never shown again after saving, never printed into a page and never logged.
@@ -22,7 +23,9 @@ Lightweight Cloudflare Turnstile protection for the WordPress login, lost passwo
 - **Test Your Keys** box with a live Turnstile widget that checks the Site Key and Secret Key against Cloudflare.
 - Optional keys in `wp-config.php`, and an emergency kill switch if you get locked out.
 - Optional debug logging of failed checks (Cloudflare error codes only).
-- Login protection only applies to an interactive `wp-login.php` login. REST API, XML-RPC, application passwords, WP-CLI, cron and the Oxygen MCP / OAuth connector are not blocked.
+- **Turn off XML-RPC logins** (on by default): XML-RPC cannot show a Turnstile check, so logins through XML-RPC are turned off unless you untick this setting. Pingbacks are not affected.
+- The visitor IP sent to Cloudflare is taken from the `CF-Connecting-IP` header only when the request really came from a Cloudflare server. Otherwise the connecting address is used, so visitors cannot fake their IP.
+- Login protection covers `wp-login.php` and the Oxygen 6 / Breakdance Login Form. REST API, application passwords, WP-CLI, cron and the Oxygen MCP / OAuth connector are not blocked.
 
 All five form types are protected by default once both keys are saved.
 
@@ -43,7 +46,7 @@ For Oxygen / Breakdance Forms, the check runs before the form handler stores or 
 
 ## Installation
 
-1. Download `wp-turnstile-v1.2.2.zip` from the [Releases](https://github.com/YXETECH/wp-turnstile/releases) page.
+1. Download `wp-turnstile-v1.3.0.zip` from the [Releases](https://github.com/YXETECH/wp-turnstile/releases) page.
 2. In WordPress, go to **Plugins → Add New → Upload Plugin**, choose the zip, click **Install Now**, then **Activate**.
 3. In Cloudflare, create a Turnstile widget that lists this site's hostname, and copy its **Site Key** and **Secret Key**.
 
@@ -92,7 +95,7 @@ The settings page then shows a notice, the Site Key read-only, and the Secret Ke
 
 ## Where keys are stored
 
-Keys entered on the settings page are saved in the WordPress option `wp_turnstile_settings` as plain text in the database. They are not encrypted on purpose: encryption would depend on the WordPress salts, and changing the salts would break the keys. Anyone who can read the database or a database backup could see the Secret Key, so if that matters to you, use the `wp-config.php` constants instead.
+Keys entered on the settings page are saved in the WordPress option `wp_turnstile_settings` as plain text in the database. Since 1.3.0 this option is not autoloaded, so it is not loaded on every page request; settings saved by older versions are switched over automatically. They are not encrypted on purpose: encryption would depend on the WordPress salts, and changing the salts would break the keys. Anyone who can read the database or a database backup could see the Secret Key, so if that matters to you, use the `wp-config.php` constants instead.
 
 ## Locked out of wp-admin?
 
@@ -123,6 +126,13 @@ If the widget itself shows an error, make sure the site's hostname is listed on 
 Deleting the plugin from the **Plugins** screen removes its saved settings, including the saved keys.
 
 ## Changelog
+
+### 1.3.0
+- Security: the Oxygen 6 / Breakdance Login Form now requires the Turnstile check too. Before, it sent logins through a different route that skipped the check on `wp-login.php`.
+- Security: the `CF-Connecting-IP` header is now trusted only when the request comes from a Cloudflare IP address, so it can no longer be faked to hide the real visitor IP.
+- Security: the saved settings, which include the Secret Key, are no longer autoloaded on every page request. Settings saved by 1.2.1 and 1.2.2 are switched over automatically, and the saved keys and choices are kept.
+- Added a **Turn off XML-RPC logins** setting, on by default. XML-RPC cannot show a Turnstile check, so leaving it on stops logins through XML-RPC. Untick it only if you use an app that signs in with XML-RPC. Pingbacks are not affected.
+- Keeps the 1.2.2 changes: header and footer templates found by post type, `wp_turnstile` internal names, and `uninstall.php`.
 
 ### 1.2.2
 - Fixed: when looking for a form in the site header or footer, the plugin checked two fixed post IDs (12 and 14). It now finds the Oxygen 6 / Breakdance header and footer templates by their post type, so this works on any site.

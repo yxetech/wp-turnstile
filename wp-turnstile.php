@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Turnstile
  * Description: Lightweight Cloudflare Turnstile protection for WordPress login, lost password, registration, comments, and Oxygen / Breakdance Forms.
- * Version:     1.2.2
+ * Version:     1.3.0
  * Author:      YXETech
  * Author URI:  https://yxetech.net
  * Plugin URI:  https://github.com/YXETECH/wp-turnstile
@@ -123,6 +123,7 @@ final class WP_Turnstile_Guard {
 			'register' => 1,
 			'comment'  => 1,
 			'bdforms'  => 1,
+			'xmlrpc_block' => 1, // Turn off XML-RPC logins (on by default).
 			'theme'    => 'auto',
 			'debug'    => 0,
 			'site_key' => '',
@@ -167,6 +168,12 @@ final class WP_Turnstile_Guard {
 	public static function boot() {
 		add_action( 'admin_menu', array( __CLASS__, 'admin_menu' ) );
 		add_action( 'admin_init', array( __CLASS__, 'register_settings' ) );
+		// Keep the saved settings (which hold the Secret Key) out of the autoloaded options.
+		add_action( 'plugins_loaded', array( __CLASS__, 'migrate_autoload' ) );
+		add_action( 'added_option', array( __CLASS__, 'keep_autoload_off' ) );
+		add_action( 'updated_option', array( __CLASS__, 'keep_autoload_off' ) );
+		// Optional: turn off XML-RPC logins (XML-RPC cannot show a Turnstile check).
+		add_filter( 'xmlrpc_enabled', array( __CLASS__, 'filter_xmlrpc_enabled' ) );
 		add_action( 'admin_post_wp_turnstile_clear_keys', array( __CLASS__, 'handle_clear_keys' ) );
 		add_action( 'admin_post_wp_turnstile_test', array( __CLASS__, 'handle_test' ) );
 		add_action( 'admin_enqueue_scripts', array( __CLASS__, 'admin_assets' ) );
@@ -191,6 +198,10 @@ final class WP_Turnstile_Guard {
 		// Server-side: runs before the AJAX handler stores or emails anything.
 		add_action( 'wp_ajax_breakdance_form_custom', array( __CLASS__, 'check_bd_form' ), 1 );
 		add_action( 'wp_ajax_nopriv_breakdance_form_custom', array( __CLASS__, 'check_bd_form' ), 1 );
+		// Breakdance Login Form submits to admin-ajax.php as breakdance_form_login (not wp-login.php).
+		// Priority 1 runs before Breakdance's own login handler.
+		add_action( 'wp_ajax_breakdance_form_login', array( __CLASS__, 'check_bd_login' ), 1 );
+		add_action( 'wp_ajax_nopriv_breakdance_form_login', array( __CLASS__, 'check_bd_login' ), 1 );
 		// Extra safety net: field validation (no-op if already verified above).
 		add_filter( 'breakdance_form_validate_field', array( __CLASS__, 'check_bd_field' ), 10, 2 );
 	}
@@ -269,7 +280,9 @@ final class WP_Turnstile_Guard {
 	private static $bd_printed = array();
 
 	public static function render_bd_widget( $form = null ) {
-		if ( ! self::enabled( 'bdforms' ) ) {
+		// Shown when Breakdance forms are protected, or when login is protected
+		// (the Breakdance Login Form needs the widget too).
+		if ( ! self::bd_widget_needed() ) {
 			return;
 		}
 		$id = is_object( $form ) ? spl_object_hash( $form ) : ( is_array( $form ) ? md5( serialize( array_keys( $form ) ) . count( self::$bd_printed ) ) : 'f' . count( self::$bd_printed ) );
@@ -308,7 +321,7 @@ final class WP_Turnstile_Guard {
 			self::enqueue_api();
 		}
 		// Breakdance forms: detect on this page via Oxygen's rendered output.
-		if ( self::enabled( 'bdforms' ) && self::page_has_bd_form() ) {
+		if ( self::bd_widget_needed() && self::page_has_bd_form() ) {
 			self::$bd_form_seen = true;
 			self::enqueue_api();
 		}
@@ -350,7 +363,7 @@ final class WP_Turnstile_Guard {
 		foreach ( array_unique( array_filter( $ids ) ) as $id ) {
 			foreach ( array( '_oxygen_data', '_breakdance_data' ) as $meta ) {
 				$data = get_post_meta( $id, $meta, true );
-				if ( $data && false !== strpos( is_string( $data ) ? $data : wp_json_encode( $data ), 'FormBuilder' ) ) {
+				if ( $data && false !== preg_match( '/FormBuilder|LoginForm/', is_string( $data ) ? $data : wp_json_encode( $data ) ) ) {
 					return true;
 				}
 			}
@@ -383,14 +396,100 @@ final class WP_Turnstile_Guard {
 	 * Server-side verification
 	 * ------------------------------------------------------------------ */
 
-	/** Visitor IP: Cloudflare header first, then REMOTE_ADDR. */
+	/**
+	 * Cloudflare's published IP ranges.
+	 * WHERE TO UPDATE: if Cloudflare ever changes its ranges, copy the new lists from
+	 * https://www.cloudflare.com/ips-v4 and https://www.cloudflare.com/ips-v6 into the two lists below.
+	 * (Checked against those pages on 24 Dec 2026.)
+	 */
+	private static function cloudflare_ranges() {
+		return array(
+			// IPv4
+			'173.245.48.0/20',
+			'103.21.244.0/22',
+			'103.22.200.0/22',
+			'103.31.4.0/22',
+			'141.101.64.0/18',
+			'108.162.192.0/18',
+			'190.93.240.0/20',
+			'188.114.96.0/20',
+			'197.234.240.0/22',
+			'198.41.128.0/17',
+			'162.158.0.0/15',
+			'104.16.0.0/13',
+			'104.24.0.0/14',
+			'172.64.0.0/13',
+			'131.0.72.0/22',
+			// IPv6
+			'2400:cb00::/32',
+			'2606:4700::/32',
+			'2803:f800::/32',
+			'2405:b500::/32',
+			'2405:8100::/32',
+			'2a06:98c0::/29',
+			'2c0f:f248::/32',
+		);
+	}
+
+	/** Is this IP address inside one CIDR range (works for IPv4 and IPv6)? */
+	private static function ip_in_range( $ip, $cidr ) {
+		$parts = explode( '/', $cidr );
+		if ( 2 !== count( $parts ) ) {
+			return false;
+		}
+		$ip_bin  = @inet_pton( $ip ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		$net_bin = @inet_pton( $parts[0] ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		if ( false === $ip_bin || false === $net_bin || strlen( $ip_bin ) !== strlen( $net_bin ) ) {
+			return false; // One is IPv4 and the other IPv6, or invalid.
+		}
+		$bits  = (int) $parts[1];
+		$bytes = intdiv( $bits, 8 );
+		$rest  = $bits % 8;
+		if ( $bytes > 0 && 0 !== substr_compare( $ip_bin, substr( $net_bin, 0, $bytes ), 0, $bytes ) ) {
+			return false;
+		}
+		if ( $rest > 0 ) {
+			$mask = ( 0xFF << ( 8 - $rest ) ) & 0xFF;
+			if ( ( ord( $ip_bin[ $bytes ] ) & $mask ) !== ( ord( $net_bin[ $bytes ] ) & $mask ) ) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** Did this request really arrive through Cloudflare? */
+	private static function request_came_through_cloudflare() {
+		if ( empty( $_SERVER['REMOTE_ADDR'] ) ) {
+			return false;
+		}
+		$remote = filter_var( trim( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ), FILTER_VALIDATE_IP );
+		if ( ! $remote ) {
+			return false;
+		}
+		foreach ( self::cloudflare_ranges() as $range ) {
+			if ( self::ip_in_range( $remote, $range ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Visitor IP. The CF-Connecting-IP header is only trusted when the request
+	 * really came from a Cloudflare server (REMOTE_ADDR in Cloudflare's ranges).
+	 * Otherwise anyone could fake that header, so REMOTE_ADDR is used instead.
+	 */
 	private static function client_ip() {
-		foreach ( array( 'HTTP_CF_CONNECTING_IP', 'REMOTE_ADDR' ) as $h ) {
-			if ( ! empty( $_SERVER[ $h ] ) ) {
-				$ip = filter_var( trim( wp_unslash( $_SERVER[ $h ] ) ), FILTER_VALIDATE_IP );
-				if ( $ip ) {
-					return $ip;
-				}
+		if ( ! empty( $_SERVER['HTTP_CF_CONNECTING_IP'] ) && self::request_came_through_cloudflare() ) {
+			$ip = filter_var( trim( wp_unslash( $_SERVER['HTTP_CF_CONNECTING_IP'] ) ), FILTER_VALIDATE_IP );
+			if ( $ip ) {
+				return $ip;
+			}
+		}
+		if ( ! empty( $_SERVER['REMOTE_ADDR'] ) ) {
+			$ip = filter_var( trim( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ), FILTER_VALIDATE_IP );
+			if ( $ip ) {
+				return $ip;
 			}
 		}
 		return '';
@@ -506,6 +605,63 @@ final class WP_Turnstile_Guard {
 		}
 	}
 
+	/** Should the Turnstile widget be printed on Breakdance forms (including the Login Form)? */
+	private static function bd_widget_needed() {
+		return self::enabled( 'bdforms' ) || self::enabled( 'login' );
+	}
+
+	/**
+	 * Breakdance Login Form: check Turnstile before Breakdance tries the password.
+	 * Enforced when "WordPress Login" protection is on, or when Breakdance forms
+	 * protection is on (the widget is shown in both cases).
+	 */
+	public static function check_bd_login() {
+		if ( ( self::enabled( 'login' ) || self::enabled( 'bdforms' ) ) && ! self::verify( 'breakdance_login' ) ) {
+			wp_send_json_error( array( 'type' => 'error', 'message' => self::MESSAGE ), 400 );
+		}
+	}
+
+	/**
+	 * XML-RPC logins: when the setting is on, XML-RPC methods that need a username
+	 * and password are turned off. Pingbacks keep working.
+	 */
+	public static function filter_xmlrpc_enabled( $enabled ) {
+		$s = self::settings();
+		if ( ! empty( $s['xmlrpc_block'] ) && ! ( defined( 'WP_TURNSTILE_DISABLED' ) && constant( 'WP_TURNSTILE_DISABLED' ) ) ) {
+			return false;
+		}
+		return $enabled;
+	}
+
+	/** Switch the saved settings option to autoload=no, keeping its value. */
+	public static function keep_autoload_off( $option ) {
+		if ( self::OPT !== $option ) {
+			return;
+		}
+		if ( function_exists( 'wp_set_option_autoload' ) ) {
+			wp_set_option_autoload( self::OPT, false );
+		} else {
+			global $wpdb;
+			$wpdb->update( $wpdb->options, array( 'autoload' => 'no' ), array( 'option_name' => self::OPT ) ); // phpcs:ignore WordPress.DB
+		}
+	}
+
+	/**
+	 * One-time style migration for settings saved by older versions: if the option
+	 * is still autoloaded, mark it autoload=no. The saved value is not changed.
+	 */
+	public static function migrate_autoload() {
+		global $wpdb;
+		$autoload = $wpdb->get_var( $wpdb->prepare( "SELECT autoload FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", self::OPT ) ); // phpcs:ignore WordPress.DB
+		if ( null === $autoload ) {
+			return; // Nothing saved yet.
+		}
+		if ( in_array( $autoload, array( 'no', 'off', 'auto-off' ), true ) ) {
+			return; // Already not autoloaded.
+		}
+		self::keep_autoload_off( self::OPT );
+	}
+
 	public static function check_bd_field( $field_errors, $field ) {
 		if ( self::enabled( 'bdforms' ) && ! self::verify( 'breakdance_form_validate' ) && is_wp_error( $field_errors ) ) {
 			$field_errors->add( 'wp_turnstile_failed', self::MESSAGE );
@@ -528,7 +684,7 @@ final class WP_Turnstile_Guard {
 	public static function sanitize( $in ) {
 		$old = self::settings();
 		$out = array();
-		foreach ( array( 'login', 'lostpass', 'register', 'comment', 'bdforms', 'debug' ) as $k ) {
+		foreach ( array( 'login', 'lostpass', 'register', 'comment', 'bdforms', 'xmlrpc_block', 'debug' ) as $k ) {
 			$out[ $k ] = empty( $in[ $k ] ) ? 0 : 1;
 		}
 		$theme        = isset( $in['theme'] ) ? sanitize_key( $in['theme'] ) : 'auto';
@@ -772,6 +928,7 @@ final class WP_Turnstile_Guard {
 			printf( '<label><input type="checkbox" name="%s[%s]" value="1" %s> %s</label><br>', esc_attr( $o ), esc_attr( $k ), checked( ! empty( $s[ $k ] ), true, false ), esc_html( $label ) );
 		}
 		echo '</td></tr>';
+		echo '<tr><th>XML-RPC logins</th><td><label><input type="checkbox" name="' . esc_attr( $o ) . '[xmlrpc_block]" value="1" ' . checked( ! empty( $s['xmlrpc_block'] ), true, false ) . '> Turn off XML-RPC logins</label><p class="description">On by default. XML-RPC (used by some apps and by password-guessing attempts) cannot show a Turnstile check, so leaving this on stops logins through XML-RPC. Untick it only if you use an app that signs in with XML-RPC. Pingbacks are not affected.</p></td></tr>';
 		echo '<tr><th><label for="wp_turnstile_theme">Widget theme</label></th><td><select id="wp_turnstile_theme" name="' . $o . '[theme]">';
 		foreach ( array( 'auto', 'light', 'dark' ) as $t ) {
 			printf( '<option value="%s" %s>%s</option>', $t, selected( $s['theme'], $t, false ), ucfirst( $t ) );
